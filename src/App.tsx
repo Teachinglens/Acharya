@@ -26,7 +26,6 @@ export default function App() {
   const [latestNews, setLatestNews] = useState<NewsItem[]>([]);
   const [selectedNewsId, setSelectedNewsId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [filterStroke, setFilterStroke] = useState<string>('All');
   const [filterKU, setFilterKU] = useState<string>('All');
   const [user, setUser] = useState<User | null>(null);
 
@@ -195,14 +194,6 @@ export default function App() {
     activeTab === 'Gallery' ||
     activeTab === 'News';
 
-  const strokeFilterOptions = React.useMemo(() => {
-    const base = ['Bebas', 'Dada', 'Punggung', 'Kupu', 'Papan'];
-    const extras = ['Ganti', 'Estafet'];
-    const customText = customEvents.map(c => c.name.toLowerCase()).join(' ');
-    const dynamicExtras = extras.filter(label => customText.includes(label.toLowerCase()));
-    return [...base, ...dynamicExtras];
-  }, [customEvents]);
-
   return (
     <div className={`main-grid ${isSidebarHidden ? 'sidebar-hidden' : ''}`}>
       <header className="header">
@@ -287,27 +278,6 @@ export default function App() {
       <aside className="sidebar">
         {activeTab === 'Event' ? (
           <section className="flex flex-col gap-6">
-            <div className="flex flex-col gap-4">
-              <h3 className="text-[11px] uppercase font-black tracking-[0.2em] text-slate-400 px-2">Filter Gaya</h3>
-              <div className="flex flex-wrap gap-2">
-                <button 
-                  onClick={() => setFilterStroke('All')}
-                  className={`px-3 py-1.5 rounded-full text-[9px] font-black uppercase tracking-widest transition-all ${filterStroke === 'All' ? 'bg-brand-blue text-white shadow-md' : 'bg-slate-100 text-slate-400 hover:bg-slate-200'}`}
-                >
-                  All
-                </button>
-                {strokeFilterOptions.map(stroke => (
-                  <button 
-                    key={stroke}
-                    onClick={() => setFilterStroke(stroke)}
-                    className={`px-3 py-1.5 rounded-full text-[9px] font-black uppercase tracking-widest transition-all ${filterStroke === stroke ? 'bg-brand-blue text-white shadow-md' : 'bg-slate-100 text-slate-400 hover:bg-slate-200'}`}
-                  >
-                    {stroke}
-                  </button>
-                ))}
-              </div>
-            </div>
-
             <div className="flex flex-col gap-4">
               <h3 className="text-[11px] uppercase font-black tracking-[0.2em] text-slate-400 px-2">Filter Kelompok Umur</h3>
               <div className="grid grid-cols-2 gap-2">
@@ -585,7 +555,6 @@ export default function App() {
               <CompetitionManager 
                 athletes={athletes} 
                 customEvents={customEvents}
-                filterStroke={filterStroke}
                 filterKU={filterKU}
                 isAdmin={isAdmin}
                 initialCompId={initialEventCompId}

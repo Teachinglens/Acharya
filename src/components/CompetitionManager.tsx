@@ -9,7 +9,6 @@ import { motion, AnimatePresence } from 'motion/react';
 interface Props {
   athletes: AthleteData[];
   customEvents?: CustomEventItem[];
-  filterStroke?: string;
   filterKU?: string;
   isAdmin?: boolean;
   initialCompId?: string | null;
@@ -22,7 +21,6 @@ const CUSTOM_STYLES = ['gaya bebas', 'gaya dada', 'gaya Punggung', 'gaya Kupu', 
 export default function CompetitionManager({
   athletes,
   customEvents = [],
-  filterStroke = 'All',
   filterKU = 'All',
   isAdmin = false,
   initialCompId = null,
@@ -805,7 +803,6 @@ export default function CompetitionManager({
                 <tbody className="divide-y divide-slate-100">
                   {entries
                     .filter(entry => {
-                      if (filterStroke !== 'All' && !entry.eventName.toLowerCase().includes(filterStroke.toLowerCase())) return false;
                       if (filterKU !== 'All') {
                         const athlete = athletes.find(a => isSameAthlete(a.fullName, entry.athleteName));
                         if (!athlete || !athlete.birthDate) return false;
