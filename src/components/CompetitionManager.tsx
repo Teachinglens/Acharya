@@ -1,42 +1,105 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { collection, addDoc, query, orderBy, onSnapshot, updateDoc, doc, serverTimestamp, deleteDoc, deleteField, getDocs, where } from 'firebase/firestore';
-import { db } from '../lib/firebase';
-import { Competition, CompetitionEntry, AthleteData, SWIMMING_EVENTS } from '../types';
-import { getKelompokUmur, normalizeGender, getBirthYear, isSameAthlete } from '../lib/athleteUtils';
-import { Plus, Trophy, Users, Clock, Trash2, ArrowLeft, Loader2, Save, Calendar } from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { Competition, CompetitionEntry, AthleteData, SWIMMING_EVENTS, CustomEventItem } from '../types';
+import { getKelompokUmur, normalizeGender, isSameAthlete, mergeSwimmingEvents, normalizeEventName } from '../lib/athleteUtils';
+import { Plus, Trophy, Trash2, ArrowLeft, Loader2, Calendar, SlidersHorizontal, X, Check } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface Props {
   athletes: AthleteData[];
+  customEvents?: CustomEventItem[];
   filterStroke?: string;
   filterKU?: string;
   isAdmin?: boolean;
+  initialCompId?: string | null;
+  onClearInitialComp?: () => void;
 }
 
-export default function CompetitionManager({ athletes, filterStroke = 'All', filterKU = 'All', isAdmin = false }: Props) {
+const CUSTOM_DISTANCES = ['25M', '50M', '100M', '200M', '400M', '800M', '1500M', '4x25M', '4x50M', '4x100M'];
+const CUSTOM_STYLES = ['gaya bebas', 'gaya dada', 'gaya Punggung', 'gaya Kupu', 'gaya ganti', 'papan bebas', 'papan dada', 'estafet gaya bebas', 'estafet gaya ganti'];
+
+export default function CompetitionManager({
+  athletes,
+  customEvents = [],
+  filterStroke = 'All',
+  filterKU = 'All',
+  isAdmin = false,
+  initialCompId = null,
+  onClearInitialComp,
+}: Props) {
   const [competitions, setCompetitions] = useState<Competition[]>([]);
   const [selectedComp, setSelectedComp] = useState<Competition | null>(null);
   const [entries, setEntries] = useState<CompetitionEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [isAddingComp, setIsAddingComp] = useState(false);
   const [isAddingEntry, setIsAddingEntry] = useState(false);
+  const [isManagingCustomEvents, setIsManagingCustomEvents] = useState(false);
   const [selectedAthletes, setSelectedAthletes] = useState<string[]>([]);
   const [selectedEvents, setSelectedEvents] = useState<string[]>([]);
   const [athleteSearch, setAthleteSearch] = useState('');
+  const [customEventInput, setCustomEventInput] = useState('');
+  const [selectedDistance, setSelectedDistance] = useState('');
+  const [selectedStyle, setSelectedStyle] = useState('');
+  const [savingCustomEvent, setSavingCustomEvent] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     id: string;
-    type: 'competition' | 'entry';
+    type: 'competition' | 'entry' | 'custom_event';
     title: string;
   } | null>(null);
 
+  const availableEvents = useMemo(() => {
+    return mergeSwimmingEvents(
+      SWIMMING_EVENTS,
+      customEvents.map(ev => ev.name),
+      entries.map(e => e.eventName)
+    );
+  }, [customEvents, entries]);
+
+  const customEventByNorm = useMemo(() => {
+    const map = new Map<string, CustomEventItem>();
+    customEvents.forEach(item => {
+      map.set(normalizeEventName(item.name), item);
+    });
+    return map;
+  }, [customEvents]);
+
+  const defaultEventNorms = useMemo(
+    () => new Set(SWIMMING_EVENTS.map(ev => normalizeEventName(ev))),
+    []
+  );
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
   useEffect(() => {
     const q = query(collection(db, 'competitions'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setCompetitions(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Competition)));
-      setLoading(false);
-    });
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        setCompetitions(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Competition)));
+        setLoading(false);
+      },
+      (error) => {
+        setLoading(false);
+        handleFirestoreError(error, OperationType.LIST, 'competitions');
+      }
+    );
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    if (!initialCompId || competitions.length === 0) return;
+    const match = competitions.find(c => c.id === initialCompId);
+    if (match) {
+      setSelectedComp(match);
+      onClearInitialComp?.();
+    }
+  }, [initialCompId, competitions, onClearInitialComp]);
 
   useEffect(() => {
     if (!selectedComp) {
@@ -44,11 +107,80 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
       return;
     }
     const q = query(collection(db, 'competition_entries'), where('competitionId', '==', selectedComp.id));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setEntries(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CompetitionEntry)));
-    });
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        setEntries(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CompetitionEntry)));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'competition_entries');
+      }
+    );
     return unsubscribe;
   }, [selectedComp]);
+
+  const handleComposeCustom = (distance: string, style: string) => {
+    setSelectedDistance(distance);
+    setSelectedStyle(style);
+    const combined = [distance, style].filter(Boolean).join(' ').trim();
+    setCustomEventInput(combined);
+  };
+
+  const handleAddCustomEvent = async (autoSelect = false) => {
+    const trimmed = customEventInput.trim().replace(/\s+/g, ' ');
+    if (!trimmed) {
+      setFeedback({ type: 'error', message: 'Masukkan nama nomor gaya terlebih dahulu.' });
+      return;
+    }
+    if (trimmed.length > 100) {
+      setFeedback({ type: 'error', message: 'Nama nomor gaya maksimal 100 karakter.' });
+      return;
+    }
+
+    const norm = normalizeEventName(trimmed);
+    const existing = availableEvents.find(ev => normalizeEventName(ev) === norm);
+    if (existing) {
+      if (autoSelect && !selectedEvents.includes(existing)) {
+        setSelectedEvents(prev => [...prev, existing]);
+      }
+      setFeedback({ type: 'success', message: `Nomor "${existing}" sudah tersedia dan siap dipilih.` });
+      setCustomEventInput('');
+      setSelectedDistance('');
+      setSelectedStyle('');
+      return;
+    }
+
+    setSavingCustomEvent(true);
+    try {
+      await addDoc(collection(db, 'custom_events'), {
+        name: trimmed,
+        createdAt: serverTimestamp(),
+      });
+      if (autoSelect) {
+        setSelectedEvents(prev => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+      }
+      setCustomEventInput('');
+      setSelectedDistance('');
+      setSelectedStyle('');
+      setFeedback({ type: 'success', message: `Nomor gaya "${trimmed}" berhasil ditambahkan.` });
+    } catch (err) {
+      console.error('Add custom event error:', err);
+      setFeedback({ type: 'error', message: 'Gagal menyimpan nomor gaya custom. Pastikan Anda login sebagai admin.' });
+    } finally {
+      setSavingCustomEvent(false);
+    }
+  };
+
+  const executeDeleteCustomEvent = async (eventId: string, name: string) => {
+    try {
+      await deleteDoc(doc(db, 'custom_events', eventId));
+      setSelectedEvents(prev => prev.filter(ev => normalizeEventName(ev) !== normalizeEventName(name)));
+      setFeedback({ type: 'success', message: `Nomor gaya custom "${name}" dihapus dari daftar pilihan.` });
+    } catch (err) {
+      console.error('Delete custom event error:', err);
+      setFeedback({ type: 'error', message: 'Gagal menghapus nomor gaya custom.' });
+    }
+  };
 
   const addCompetition = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -183,6 +315,27 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
 
   return (
     <div className="space-y-6">
+      {feedback && (
+        <div
+          role="status"
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-semibold ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-red-50 border-red-200 text-red-700'
+          }`}
+        >
+          <span>{feedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-current opacity-60 hover:opacity-100 cursor-pointer"
+            aria-label="Tutup notifikasi"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       <AnimatePresence mode="wait">
         {!selectedComp ? (
           <motion.div 
@@ -192,17 +345,143 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
             exit={{ opacity: 0, x: 20 }}
             className="flex flex-col gap-6"
           >
-            <div className="flex justify-between items-center">
+            <div className="flex flex-wrap justify-between items-center gap-3">
               <h2 className="text-sm font-black uppercase tracking-widest text-slate-800">Daftar Perlombaan</h2>
               {isAdmin && (
-                <button 
-                  onClick={() => setIsAddingComp(true)}
-                  className="btn-primary py-2 px-4 flex items-center gap-2"
-                >
-                  <Plus size={16} /> Tambah Perlombaan
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsManagingCustomEvents(prev => !prev)}
+                    className="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 hover:border-brand-blue hover:text-brand-blue text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <SlidersHorizontal size={14} /> Nomor Gaya Custom ({customEvents.length})
+                  </button>
+                  <button 
+                    onClick={() => setIsAddingComp(true)}
+                    className="btn-primary py-2 px-4 flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus size={16} /> Tambah Perlombaan
+                  </button>
+                </div>
               )}
             </div>
+
+            {isAdmin && isManagingCustomEvents && (
+              <motion.div
+                initial={{ opacity: 0, y: -8 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5"
+              >
+                <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">Kelola Nomor Gaya Custom</h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Tambahkan nomor lomba di luar daftar standar (contoh: 100M gaya bebas, 200M gaya ganti, 4x25M estafet). Nomor yang disimpan otomatis tersedia di semua event, Best Time, dan Time Record.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsManagingCustomEvents(false)}
+                    className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                    aria-label="Tutup panel"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex flex-wrap gap-1.5 items-center">
+                    <span className="text-[11px] font-semibold text-slate-400 mr-1">Jarak:</span>
+                    {CUSTOM_DISTANCES.map(dist => (
+                      <button
+                        key={dist}
+                        type="button"
+                        onClick={() => handleComposeCustom(dist, selectedStyle)}
+                        className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold tabular-nums transition-colors cursor-pointer ${
+                          selectedDistance === dist
+                            ? 'bg-brand-blue text-white border-brand-blue'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-brand-blue'
+                        }`}
+                      >
+                        {dist}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 items-center">
+                    <span className="text-[11px] font-semibold text-slate-400 mr-1">Gaya:</span>
+                    {CUSTOM_STYLES.map(style => (
+                      <button
+                        key={style}
+                        type="button"
+                        onClick={() => handleComposeCustom(selectedDistance, style)}
+                        className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold capitalize transition-colors cursor-pointer ${
+                          selectedStyle === style
+                            ? 'bg-brand-blue text-white border-brand-blue'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-brand-blue'
+                        }`}
+                      >
+                        {style}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={customEventInput}
+                      onChange={e => setCustomEventInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddCustomEvent(false);
+                        }
+                      }}
+                      placeholder="Ketik nomor gaya custom, mis: 100M gaya ganti"
+                      maxLength={100}
+                      className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-800 outline-none focus:border-brand-blue"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingCustomEvent || !customEventInput.trim()}
+                      onClick={() => handleAddCustomEvent(false)}
+                      className="bg-brand-blue text-white px-5 py-2 rounded-lg text-xs font-semibold hover:bg-brand-navy transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {savingCustomEvent ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+                      Simpan Nomor
+                    </button>
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-100 pt-4">
+                  <div className="text-[11px] font-semibold text-slate-500 mb-2">
+                    Daftar Nomor Custom Tersimpan ({customEvents.length})
+                  </div>
+                  {customEvents.length === 0 ? (
+                    <p className="text-xs text-slate-400">Belum ada nomor gaya custom tersimpan.</p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {customEvents.map(ev => (
+                        <div
+                          key={ev.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/70"
+                        >
+                          <span className="text-xs font-semibold text-slate-700 truncate">{ev.name}</span>
+                          {ev.id && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelete({ id: ev.id!, type: 'custom_event', title: ev.name })}
+                              className="text-slate-400 hover:text-red-600 p-1 rounded cursor-pointer"
+                              title={`Hapus ${ev.name}`}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </motion.div>
+            )}
 
             {isAddingComp && (
               <motion.div 
@@ -358,29 +637,135 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
                     <motion.div 
                       initial={{ opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: 'auto' }}
-                      className="space-y-3"
+                      className="space-y-4"
                     >
-                      <label className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 block pb-2 border-b border-slate-100">2. Pilih Nomor Lomba ({selectedEvents.length})</label>
-                      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 p-2 bg-slate-50/50 rounded-lg">
-                        {SWIMMING_EVENTS.map(ev => (
-                          <label key={ev} className={`flex items-center gap-2 p-2 rounded border cursor-pointer transition-all ${
-                            selectedEvents.includes(ev) ? 'bg-brand-blue/10 border-brand-blue' : 'bg-white border-slate-100 hover:border-slate-300'
-                          }`}>
-                            <input 
-                              type="checkbox"
-                              className="hidden"
-                              checked={selectedEvents.includes(ev)}
-                              onChange={(e) => {
-                                if (e.target.checked) setSelectedEvents([...selectedEvents, ev]);
-                                else setSelectedEvents(selectedEvents.filter(name => name !== ev));
-                              }}
-                            />
-                            <span className={`text-[10px] font-bold uppercase tracking-tight ${
-                              selectedEvents.includes(ev) ? 'text-brand-blue' : 'text-slate-600'
-                            }`}>{ev}</span>
-                          </label>
-                        ))}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                        <label className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-400">
+                          2. Pilih Nomor Lomba ({selectedEvents.length})
+                        </label>
+                        <span className="text-[11px] text-slate-400">
+                          {SWIMMING_EVENTS.length} standar · {availableEvents.length - SWIMMING_EVENTS.length} custom
+                        </span>
                       </div>
+
+                      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 p-2 bg-slate-50/50 rounded-lg">
+                        {availableEvents.map(ev => {
+                          const norm = normalizeEventName(ev);
+                          const isCustom = !defaultEventNorms.has(norm);
+                          const savedCustom = customEventByNorm.get(norm);
+                          const isChecked = selectedEvents.includes(ev);
+                          return (
+                            <div
+                              key={ev}
+                              className={`flex items-center justify-between gap-1 rounded border transition-all ${
+                                isChecked ? 'bg-brand-blue/10 border-brand-blue' : 'bg-white border-slate-200 hover:border-slate-300'
+                              }`}
+                            >
+                              <label className="flex items-center gap-2 p-2 flex-1 min-w-0 cursor-pointer">
+                                <input 
+                                  type="checkbox"
+                                  className="hidden"
+                                  checked={isChecked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) setSelectedEvents([...selectedEvents, ev]);
+                                    else setSelectedEvents(selectedEvents.filter(name => name !== ev));
+                                  }}
+                                />
+                                <span className={`w-3.5 h-3.5 rounded-sm border flex items-center justify-center shrink-0 ${
+                                  isChecked ? 'bg-brand-blue border-brand-blue text-white' : 'border-slate-300 bg-white'
+                                }`}>
+                                  {isChecked && <Check size={10} strokeWidth={3} />}
+                                </span>
+                                <span className={`text-[10px] font-bold uppercase tracking-tight truncate ${
+                                  isChecked ? 'text-brand-blue' : 'text-slate-600'
+                                }`}>
+                                  {ev}
+                                </span>
+                              </label>
+                              {isCustom && savedCustom?.id && isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setConfirmDelete({ id: savedCustom.id!, type: 'custom_event', title: savedCustom.name });
+                                  }}
+                                  className="p-1.5 mr-1 text-slate-300 hover:text-red-500 transition-colors cursor-pointer shrink-0"
+                                  title={`Hapus nomor custom ${savedCustom.name}`}
+                                >
+                                  <X size={12} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {isAdmin && (
+                        <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-slate-700">
+                              + Tambah Nomor Gaya Custom
+                            </span>
+                            <span className="text-[11px] text-slate-400">Otomatis tersimpan & terpilih</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {CUSTOM_DISTANCES.slice(0, 7).map(dist => (
+                              <button
+                                key={dist}
+                                type="button"
+                                onClick={() => handleComposeCustom(dist, selectedStyle)}
+                                className={`px-2 py-1 rounded border text-[11px] font-semibold tabular-nums cursor-pointer transition-colors ${
+                                  selectedDistance === dist
+                                    ? 'bg-brand-blue text-white border-brand-blue'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:border-brand-blue'
+                                }`}
+                              >
+                                {dist}
+                              </button>
+                            ))}
+                            {['gaya bebas', 'gaya dada', 'gaya Punggung', 'gaya Kupu', 'gaya ganti', 'estafet'].map(style => (
+                              <button
+                                key={style}
+                                type="button"
+                                onClick={() => handleComposeCustom(selectedDistance, style)}
+                                className={`px-2 py-1 rounded border text-[11px] font-semibold capitalize cursor-pointer transition-colors ${
+                                  selectedStyle === style
+                                    ? 'bg-slate-800 text-white border-slate-800'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:border-slate-500'
+                                }`}
+                              >
+                                {style}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={customEventInput}
+                              onChange={e => setCustomEventInput(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleAddCustomEvent(true);
+                                }
+                              }}
+                              placeholder="Contoh: 100M gaya bebas atau 200M gaya ganti"
+                              maxLength={100}
+                              className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 outline-none focus:border-brand-blue"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingCustomEvent || !customEventInput.trim()}
+                              onClick={() => handleAddCustomEvent(true)}
+                              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-brand-blue transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              {savingCustomEvent ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
+                              Tambah & Pilih
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </motion.div>
                   )}
 
@@ -487,9 +872,15 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
               </div>
               <h3 className="text-lg font-black text-slate-800 uppercase tracking-tight">Konfirmasi Hapus</h3>
               <p className="text-slate-500 text-xs font-semibold mt-2 leading-relaxed">
-                Apakah Anda yakin ingin menghapus {confirmDelete.type === 'competition' ? 'kompetisi' : 'entri'}{' '}
+                Apakah Anda yakin ingin menghapus{' '}
+                {confirmDelete.type === 'competition'
+                  ? 'kompetisi'
+                  : confirmDelete.type === 'custom_event'
+                    ? 'nomor gaya custom'
+                    : 'entri'}{' '}
                 <strong className="text-slate-800">"{confirmDelete.title}"</strong>?
                 {confirmDelete.type === 'competition' && ' Semua entri atlet di dalam kompetisi ini juga akan dihapus permanen.'}
+                {confirmDelete.type === 'custom_event' && ' Catatan waktu historis yang sudah tercatat di event sebelumnya tetap aman tersimpan.'}
               </p>
             </div>
             <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3 justify-end">
@@ -502,15 +893,17 @@ export default function CompetitionManager({ athletes, filterStroke = 'All', fil
               </button>
               <button 
                 onClick={async () => {
-                  const { id, type } = confirmDelete;
+                  const { id, type, title } = confirmDelete;
                   setConfirmDelete(null);
                   if (type === 'competition') {
                     await executeDeleteCompetition(id);
+                  } else if (type === 'custom_event') {
+                    await executeDeleteCustomEvent(id, title);
                   } else {
                     await executeDeleteEntry(id);
                   }
                 }}
-                className="bg-red-500 text-white px-8 py-3 rounded-xl font-black uppercase text-[10px] tracking-widest hover:bg-red-650 shadow-md transition-all active:scale-95 cursor-pointer"
+                className="bg-red-500 text-white px-8 py-3 rounded-xl font-black uppercase text-[10px] tracking-widest hover:bg-red-600 shadow-md transition-all active:scale-95 cursor-pointer"
               >
                 Ya, Hapus
               </button>

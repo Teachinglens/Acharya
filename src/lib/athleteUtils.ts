@@ -111,4 +111,69 @@ export function parseTimeToMs(timeStr: string | null | undefined): number | null
   return totalMs;
 }
 
+export function normalizeEventName(eventName: string | null | undefined): string {
+  if (!eventName) return '';
+  return eventName.trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
+export function mergeSwimmingEvents(...groups: Array<Array<string | null | undefined>>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const group of groups) {
+    for (const raw of group) {
+      if (!raw) continue;
+      const trimmed = raw.trim().replace(/\s+/g, ' ');
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(trimmed);
+      }
+    }
+  }
+  return result;
+}
+
+export function formatMsToTime(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const minutes = Math.floor(clamped / 60000);
+  const seconds = Math.floor((clamped % 60000) / 1000);
+  const hundredths = Math.floor((clamped % 1000) / 10);
+  const secStr = minutes > 0 ? String(seconds).padStart(2, '0') : String(seconds);
+  const hsStr = String(hundredths).padStart(2, '0');
+  return minutes > 0 ? `${minutes}:${secStr}.${hsStr}` : `${secStr}.${hsStr}`;
+}
+
+export function formatTimeDiffMs(diffMs: number): string {
+  const sign = diffMs > 0 ? '+' : diffMs < 0 ? '-' : '';
+  const absMs = Math.abs(Math.round(diffMs));
+  const minutes = Math.floor(absMs / 60000);
+  const seconds = Math.floor((absMs % 60000) / 1000);
+  const hundredths = Math.floor((absMs % 1000) / 10);
+  if (minutes > 0) {
+    return `${sign}${minutes}:${String(seconds).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
+  }
+  return `${sign}${seconds}.${String(hundredths).padStart(2, '0')} dtk`;
+}
+
+export interface EntryStatusMeta {
+  kind: 'recorded' | 'non_finish' | 'pending';
+  label: string;
+}
+
+export function getEntryStatusMeta(time?: string | null, status?: string | null): EntryStatusMeta {
+  const cleaned = (time || '').trim().toUpperCase();
+  if (!cleaned) {
+    if ((status || '').toLowerCase() === 'dns') {
+      return { kind: 'non_finish', label: 'DNS' };
+    }
+    return { kind: 'pending', label: 'Belum Tercatat' };
+  }
+  if (['NS', 'DNS', 'DQ', 'DNF', 'SCR', 'SCRATCH'].includes(cleaned)) {
+    return { kind: 'non_finish', label: cleaned === 'SCRATCH' ? 'SCR' : cleaned };
+  }
+  if (parseTimeToMs(cleaned) !== null) {
+    return { kind: 'recorded', label: 'Tercatat' };
+  }
+  return { kind: 'non_finish', label: cleaned };
+}

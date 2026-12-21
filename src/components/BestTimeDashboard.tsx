@@ -1,17 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { collection, query, orderBy, onSnapshot, deleteDoc, doc } from 'firebase/firestore';
+import React, { useEffect, useState, useMemo } from 'react';
+import { collection, query, onSnapshot, deleteDoc, doc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { getKelompokUmur, normalizeGender, isSameAthlete, parseTimeToMs } from '../lib/athleteUtils';
-import { CompetitionResult, SWIMMING_EVENTS, Competition, AthleteData } from '../types';
+import { getKelompokUmur, normalizeGender, isSameAthlete, parseTimeToMs, mergeSwimmingEvents, normalizeEventName } from '../lib/athleteUtils';
+import { SWIMMING_EVENTS, Competition, AthleteData, CustomEventItem } from '../types';
 import { Trophy, Timer, Search, Trash2 } from 'lucide-react';
 
 interface Props {
   competitions?: Competition[];
   athletes?: AthleteData[];
+  customEvents?: CustomEventItem[];
   isAdmin?: boolean;
 }
 
-export default function BestTimeDashboard({ competitions = [], athletes = [], isAdmin = false }: Props) {
+export default function BestTimeDashboard({ competitions = [], athletes = [], customEvents = [], isAdmin = false }: Props) {
   const [results, setResults] = useState<any[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedEvent, setSelectedEvent] = useState<string>('All'); // Default to 'All' (Semua Gaya)
@@ -132,21 +133,29 @@ export default function BestTimeDashboard({ competitions = [], athletes = [], is
     }
   };
 
+  const eventOptions = useMemo(() => {
+    return mergeSwimmingEvents(
+      SWIMMING_EVENTS,
+      customEvents.map(ev => ev.name),
+      results.map(r => r.eventName)
+    );
+  }, [customEvents, results]);
+
   // Filter to get only the best time for each athlete in the selected event(s)
   const bestTimes = results
     .filter(r => {
       const ms = parseTimeToMs(r.time);
       return ms !== null && ms > 0;
     })
-    .filter(r => selectedEvent === 'All' || r.eventName === selectedEvent)
+    .filter(r => selectedEvent === 'All' || normalizeEventName(r.eventName) === normalizeEventName(selectedEvent))
     .filter(r => r.athleteName?.toLowerCase().includes(searchTerm.toLowerCase()))
     .filter(r => genderFilter === 'All' || r.gender === genderFilter)
     .filter(r => kuFilter === 'All' || r.ku === kuFilter)
     .reduce((acc: any[], current) => {
-      // Find matching athlete. If filtered by "All", also match by event name.
+      // Find matching athlete. If filtered by "All", also match by event name (case-insensitive).
       const existing = acc.find(item => 
         isSameAthlete(item.athleteName, current.athleteName) &&
-        (selectedEvent !== 'All' || item.eventName === current.eventName)
+        (selectedEvent !== 'All' || normalizeEventName(item.eventName) === normalizeEventName(current.eventName))
       );
       if (!existing) {
         acc.push({ ...current });
@@ -180,7 +189,7 @@ export default function BestTimeDashboard({ competitions = [], athletes = [], is
           onChange={e => setSelectedEvent(e.target.value)}
         >
           <option value="All">Semua Gaya</option>
-          {SWIMMING_EVENTS.map(ev => <option key={ev} value={ev}>{ev}</option>)}
+          {eventOptions.map(ev => <option key={ev} value={ev}>{ev}</option>)}
         </select>
         <select 
           className="p-3 bg-white border border-slate-200 rounded-xl text-sm font-bold text-brand-blue outline-none focus:ring-2 focus:ring-brand-blue/20"

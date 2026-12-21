@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { fetchAthletesFromSheet } from './services/sheetService';
 import { getBirthYear } from './lib/athleteUtils';
-import { AthleteData, Competition, NEWS_CATEGORIES, NewsCategory, NewsItem } from './types';
+import { AthleteData, Competition, CustomEventItem, NEWS_CATEGORIES, NewsCategory, NewsItem } from './types';
 import AthleteTable from './components/AthleteTable';
 import StatsDashboard from './components/StatsDashboard';
 import BestTimeDashboard from './components/BestTimeDashboard';
 import ResultInputForm from './components/ResultInputForm';
 import CompetitionManager from './components/CompetitionManager';
+import TimeRecordDashboard from './components/TimeRecordDashboard';
 import Gallery from './components/Gallery';
 import News from './components/News';
 import { motion, AnimatePresence } from 'motion/react';
@@ -20,6 +21,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('Dashboard');
   const [athletes, setAthletes] = useState<AthleteData[]>([]);
   const [competitions, setCompetitions] = useState<Competition[]>([]);
+  const [customEvents, setCustomEvents] = useState<CustomEventItem[]>([]);
+  const [initialEventCompId, setInitialEventCompId] = useState<string | null>(null);
   const [latestNews, setLatestNews] = useState<NewsItem[]>([]);
   const [selectedNewsId, setSelectedNewsId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -155,10 +158,23 @@ export default function App() {
       }
     );
 
+    // Listen to Custom Swimming Events (nomor gaya)
+    const customEventsQuery = query(collection(db, 'custom_events'), orderBy('createdAt', 'desc'));
+    const unsubscribeCustomEvents = onSnapshot(
+      customEventsQuery,
+      (snapshot) => {
+        setCustomEvents(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CustomEventItem)));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'custom_events');
+      }
+    );
+
     return () => {
       unsubscribeAuth();
       unsubscribeComps();
       unsubscribeNews();
+      unsubscribeCustomEvents();
     };
   }, []);
 
@@ -172,7 +188,20 @@ export default function App() {
     })
     .slice(0, 3);
 
-  const isSidebarHidden = activeTab === 'Dashboard' || activeTab === 'Best Time' || activeTab === 'Gallery' || activeTab === 'News';
+  const isSidebarHidden =
+    activeTab === 'Dashboard' ||
+    activeTab === 'Time Record' ||
+    activeTab === 'Best Time' ||
+    activeTab === 'Gallery' ||
+    activeTab === 'News';
+
+  const strokeFilterOptions = React.useMemo(() => {
+    const base = ['Bebas', 'Dada', 'Punggung', 'Kupu', 'Papan'];
+    const extras = ['Ganti', 'Estafet'];
+    const customText = customEvents.map(c => c.name.toLowerCase()).join(' ');
+    const dynamicExtras = extras.filter(label => customText.includes(label.toLowerCase()));
+    return [...base, ...dynamicExtras];
+  }, [customEvents]);
 
   return (
     <div className={`main-grid ${isSidebarHidden ? 'sidebar-hidden' : ''}`}>
@@ -195,8 +224,8 @@ export default function App() {
           </div>
         </div>
         
-        <nav className="flex gap-6 md:gap-10">
-          {['Dashboard', 'Event', 'Best Time', 'Gallery', 'News'].map((item) => (
+        <nav className="flex gap-4 md:gap-7 lg:gap-9">
+          {['Dashboard', 'Event', 'Time Record', 'Best Time', 'Gallery', 'News'].map((item) => (
             <button 
               key={item} 
               onClick={() => {
@@ -267,7 +296,7 @@ export default function App() {
                 >
                   All
                 </button>
-                {['Bebas', 'Dada', 'Punggung', 'Kupu', 'Papan'].map(stroke => (
+                {strokeFilterOptions.map(stroke => (
                   <button 
                     key={stroke}
                     onClick={() => setFilterStroke(stroke)}
@@ -354,6 +383,7 @@ export default function App() {
       <main className={`content-area transition-colors duration-500 ${
         activeTab === 'Dashboard' ? 'bg-brand-zinc' : 
         activeTab === 'Event' ? 'bg-slate-50' :
+        activeTab === 'Time Record' ? 'bg-slate-50/70' :
         activeTab === 'Best Time' ? 'bg-amber-50/30' : 'bg-brand-zinc'
       }`}>
         <AnimatePresence mode="wait">
@@ -554,9 +584,29 @@ export default function App() {
             >
               <CompetitionManager 
                 athletes={athletes} 
+                customEvents={customEvents}
                 filterStroke={filterStroke}
                 filterKU={filterKU}
                 isAdmin={isAdmin}
+                initialCompId={initialEventCompId}
+                onClearInitialComp={() => setInitialEventCompId(null)}
+              />
+            </motion.div>
+          ) : activeTab === 'Time Record' ? (
+            <motion.div
+              key="time-record"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+            >
+              <TimeRecordDashboard
+                competitions={competitions}
+                athletes={athletes}
+                customEvents={customEvents}
+                onOpenEvent={(compId) => {
+                  if (compId) setInitialEventCompId(compId);
+                  setActiveTab('Event');
+                }}
               />
             </motion.div>
           ) : activeTab === 'Best Time' ? (
@@ -569,7 +619,12 @@ export default function App() {
             >
               <div className="flex flex-col lg:flex-row gap-10">
                 <div className="w-full">
-                  <BestTimeDashboard competitions={competitions} athletes={athletes} isAdmin={isAdmin} />
+                  <BestTimeDashboard
+                    competitions={competitions}
+                    athletes={athletes}
+                    customEvents={customEvents}
+                    isAdmin={isAdmin}
+                  />
                 </div>
               </div>
             </motion.div>

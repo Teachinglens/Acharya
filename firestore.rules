@@ -52,6 +52,13 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidCustomEvent(data) {
+      return data.keys().hasAll(['name', 'createdAt']) &&
+             data.keys().hasOnly(['name', 'createdAt']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.createdAt is timestamp;
+    }
+
     // Registrations: Anyone can create (public sign up), Admin manages
     match /registrations/{regId} {
       allow create: if isValidId(regId) && isValidAthlete(incoming());
@@ -102,6 +109,22 @@ service cloud.firestore {
     match /photos/{photoId} {
       allow read: if true;
       allow write: if isAdmin();
+    }
+
+    // Custom swimming events (nomor gaya): Public read, Admin create/update/delete
+    match /custom_events/{eventId} {
+      allow get: if isValidId(eventId);
+      allow list: if true;
+      allow create: if isAdmin() &&
+                       isValidId(eventId) &&
+                       isValidCustomEvent(incoming()) &&
+                       incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+                       isValidId(eventId) &&
+                       isValidCustomEvent(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+      allow delete: if isAdmin() && isValidId(eventId);
     }
   }
 }

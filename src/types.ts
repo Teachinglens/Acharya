@@ -92,6 +92,12 @@ export const SWIMMING_EVENTS = [
   '50M gaya Kupu'
 ];
 
+export interface CustomEventItem {
+  id?: string;
+  name: string;
+  createdAt?: any;
+}
+
 export interface Album {
   id?: string;
   title: string;

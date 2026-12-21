@@ -101,6 +101,16 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["albumId", "url"]
+    },
+    "CustomEvent": {
+      "title": "Custom Swimming Event",
+      "description": "Custom nomor gaya created by admin for competitions and time records.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "createdAt"]
     }
   },
   "firestore": {
@@ -131,6 +141,10 @@
     "/photos/{photoId}": {
       "schema": "Photo",
       "description": "Individual photos."
+    },
+    "/custom_events/{eventId}": {
+      "schema": "CustomEvent",
+      "description": "Custom swimming event names (nomor gaya) shared across competitions."
     }
   }
 }
