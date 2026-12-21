@@ -281,13 +281,22 @@ export default function App() {
             <div className="flex flex-col gap-4">
               <h3 className="text-[11px] uppercase font-black tracking-[0.2em] text-slate-400 px-2">Filter Kelompok Umur</h3>
               <div className="grid grid-cols-2 gap-2">
-                {['All', '6', '8', '10', '12', '14', '16'].map(ku => (
+                {[
+                  { value: 'All', label: 'Semua KU' },
+                  { value: '6', label: 'KU 6' },
+                  { value: '8', label: 'KU 7–8' },
+                  { value: '10', label: 'KU 9–10' },
+                  { value: '12', label: 'KU 11–12' },
+                  { value: '14', label: 'KU 13–14' },
+                  { value: '16', label: 'KU 15–16' },
+                  { value: 'Senior', label: 'Senior (17+)' },
+                ].map(ku => (
                   <button 
-                    key={ku}
-                    onClick={() => setFilterKU(ku)}
-                    className={`px-3 py-2 rounded-xl text-[9px] font-black uppercase tracking-widest transition-all border ${filterKU === ku ? 'bg-brand-blue border-brand-blue text-white shadow-md' : 'bg-white border-slate-100 text-slate-400 hover:border-slate-200'}`}
+                    key={ku.value}
+                    onClick={() => setFilterKU(ku.value)}
+                    className={`px-2.5 py-2 rounded-xl text-[9px] font-black uppercase tracking-wider transition-all border whitespace-nowrap cursor-pointer ${filterKU === ku.value ? 'bg-brand-blue border-brand-blue text-white shadow-md' : 'bg-white border-slate-100 text-slate-500 hover:border-slate-300'}`}
                   >
-                    {ku === 'All' ? 'Semua KU' : `KU ${ku}`}
+                    {ku.label}
                   </button>
                 ))}
               </div>
