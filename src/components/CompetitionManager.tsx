@@ -40,10 +40,6 @@ export default function CompetitionManager({
   const [selectedDistance, setSelectedDistance] = useState('');
   const [selectedStyle, setSelectedStyle] = useState('');
   const [savingCustomEvent, setSavingCustomEvent] = useState(false);
-  const [timeDrafts, setTimeDrafts] = useState<Record<string, string>>({});
-  const [savingEntryIds, setSavingEntryIds] = useState<Record<string, boolean>>({});
-  const [savedEntryIds, setSavedEntryIds] = useState<Record<string, boolean>>({});
-  const [errorEntryIds, setErrorEntryIds] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     id: string;
@@ -73,7 +69,7 @@ export default function CompetitionManager({
   );
 
   useEffect(() => {
-    if (!feedback || feedback.type === 'error') return;
+    if (!feedback) return;
     const timer = window.setTimeout(() => setFeedback(null), 4000);
     return () => window.clearTimeout(timer);
   }, [feedback]);
@@ -112,23 +108,7 @@ export default function CompetitionManager({
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const nextEntries = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CompetitionEntry));
-        setEntries(nextEntries);
-        setTimeDrafts(prev => {
-          const next = { ...prev };
-          const validIds = new Set<string>();
-          nextEntries.forEach(entry => {
-            if (!entry.id) return;
-            validIds.add(entry.id);
-            if (!(entry.id in next)) {
-              next[entry.id] = entry.time || '';
-            }
-          });
-          Object.keys(next).forEach(id => {
-            if (!validIds.has(id)) delete next[id];
-          });
-          return next;
-        });
+        setEntries(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CompetitionEntry)));
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'competition_entries');
@@ -212,10 +192,9 @@ export default function CompetitionManager({
         createdAt: serverTimestamp()
       });
       setIsAddingComp(false);
-      setFeedback({ type: 'success', message: 'Perlombaan baru berhasil ditambahkan.' });
     } catch (err) {
       console.error(err);
-      setFeedback({ type: 'error', message: 'Gagal menambah kompetisi: ' + (err instanceof Error ? err.message : 'Pastikan Anda login sebagai admin.') });
+      alert('Gagal menambah kompetisi');
     }
   };
 
@@ -249,66 +228,33 @@ export default function CompetitionManager({
       setIsAddingEntry(false);
       setSelectedAthletes([]);
       setSelectedEvents([]);
-      setFeedback({ type: 'success', message: 'Atlet dan nomor lomba berhasil didaftarkan.' });
     } catch (err) {
       console.error(err);
-      setFeedback({ type: 'error', message: 'Gagal mendaftarkan atlet: ' + (err instanceof Error ? err.message : 'Pastikan Anda login sebagai admin.') });
+      alert('Gagal mendaftarkan atlet');
     } finally {
       setLoading(false);
     }
   };
 
-  const updateTime = async (entryId: string, rawTime: string) => {
+  const updateTime = async (entryId: string, time: string) => {
     const entry = entries.find(e => e.id === entryId);
     if (!entry) return;
-    if (!isAdmin) {
-      setFeedback({ type: 'error', message: 'Login sebagai admin terlebih dahulu untuk menginput catatan waktu.' });
-      return;
-    }
-
-    const cleanedTime = rawTime.trim();
-    const currentSaved = (entry.time || '').trim();
-    if (cleanedTime === currentSaved) return;
-
-    setSavingEntryIds(prev => ({ ...prev, [entryId]: true }));
-    setErrorEntryIds(prev => ({ ...prev, [entryId]: false }));
-    setSavedEntryIds(prev => ({ ...prev, [entryId]: false }));
 
     try {
-      if (cleanedTime === '') {
+      if (time === '') {
         await updateDoc(doc(db, 'competition_entries', entryId), {
           time: deleteField(),
           status: 'registered'
         });
       } else {
-        const upper = cleanedTime.toUpperCase();
         await updateDoc(doc(db, 'competition_entries', entryId), {
-          time: cleanedTime,
-          status: upper === 'DNS' ? 'dns' : 'finished'
+          time,
+          status: 'finished'
         });
       }
-      setTimeDrafts(prev => ({ ...prev, [entryId]: cleanedTime }));
-      setSavedEntryIds(prev => ({ ...prev, [entryId]: true }));
-      window.setTimeout(() => {
-        setSavedEntryIds(prev => {
-          const next = { ...prev };
-          delete next[entryId];
-          return next;
-        });
-      }, 2500);
     } catch (err) {
-      console.error('Update time error:', err);
-      setErrorEntryIds(prev => ({ ...prev, [entryId]: true }));
-      setFeedback({
-        type: 'error',
-        message: `Gagal menyimpan waktu untuk ${entry.athleteName} (${entry.eventName}): ${err instanceof Error ? err.message : 'Akses ditolak / periksa login admin.'}`,
-      });
-    } finally {
-      setSavingEntryIds(prev => {
-        const next = { ...prev };
-        delete next[entryId];
-        return next;
-      });
+      console.error(err);
+      alert('Gagal update waktu: ' + (err instanceof Error ? err.message : 'Unknown'));
     }
   };
 
@@ -336,10 +282,9 @@ export default function CompetitionManager({
       await deleteDoc(doc(db, 'competitions', compId));
       
       setSelectedComp(null);
-      setFeedback({ type: 'success', message: 'Perlombaan berhasil dihapus.' });
     } catch (err) {
       console.error('Delete error:', err);
-      setFeedback({ type: 'error', message: 'Gagal menghapus kompetisi: ' + (err instanceof Error ? err.message : 'Unknown error') });
+      alert('Gagal menghapus kompetisi: ' + (err instanceof Error ? err.message : 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -356,10 +301,9 @@ export default function CompetitionManager({
   const executeDeleteEntry = async (entryId: string) => {
     try {
       await deleteDoc(doc(db, 'competition_entries', entryId));
-      setFeedback({ type: 'success', message: 'Entri atlet berhasil dihapus.' });
     } catch (err) {
       console.error('Delete entry error:', err);
-      setFeedback({ type: 'error', message: 'Gagal menghapus entri: ' + (err instanceof Error ? err.message : 'Unknown error') });
+      alert('Gagal menghapus entri: ' + (err instanceof Error ? err.message : 'Unknown error'));
     }
   };
 
@@ -846,13 +790,7 @@ export default function CompetitionManager({
               </motion.div>
             )}
 
-            {!isAdmin && (
-              <div className="px-4 py-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold">
-                Mode baca saja — silakan klik <strong>Admin Login</strong> di bagian atas menggunakan akun admin untuk menginput atau mengubah catatan waktu.
-              </div>
-            )}
-
-            <div className="card p-0 overflow-hidden overflow-x-auto">
+            <div className="card p-0 overflow-hidden">
               <table className="w-full text-left">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-100">
@@ -873,102 +811,46 @@ export default function CompetitionManager({
                       }
                       return true;
                     })
-                    .map(entry => {
-                      const entryId = entry.id!;
-                      const draftValue = entryId in timeDrafts ? timeDrafts[entryId] : (entry.time || '');
-                      const savedValue = entry.time || '';
-                      const isDirty = draftValue.trim() !== savedValue.trim();
-                      const isSaving = Boolean(savingEntryIds[entryId]);
-                      const isSaved = Boolean(savedEntryIds[entryId]);
-                      const hasError = Boolean(errorEntryIds[entryId]);
-
-                      return (
-                        <tr key={entryId} className={`group hover:bg-slate-50/50 transition-all ${entry.time ? 'bg-green-50/30' : ''}`}>
-                          <td className="py-4 px-6 font-bold text-slate-700 uppercase tracking-tight">{entry.athleteName}</td>
-                          <td className="py-4 px-6 text-xs font-bold text-brand-blue uppercase tracking-widest">{entry.eventName}</td>
-                          <td className="py-4 px-6">
-                            {isAdmin ? (
-                              <div className="flex items-center gap-2">
-                                <input
-                                  type="text"
-                                  value={draftValue}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setTimeDrafts(prev => ({ ...prev, [entryId]: val }));
-                                    if (hasError) {
-                                      setErrorEntryIds(prev => ({ ...prev, [entryId]: false }));
-                                    }
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      updateTime(entryId, draftValue);
-                                    }
-                                  }}
-                                  onBlur={() => {
-                                    if (isDirty && !isSaving) {
-                                      updateTime(entryId, draftValue);
-                                    }
-                                  }}
-                                  placeholder="00:00.00"
-                                  disabled={isSaving}
-                                  aria-label={`Catatan waktu ${entry.athleteName} - ${entry.eventName}`}
-                                  className={`w-28 px-2.5 py-2 text-xs font-black tabular-nums border rounded-md outline-none shadow-sm transition-all bg-white ${
-                                    hasError
-                                      ? 'border-red-500 ring-2 ring-red-100'
-                                      : isDirty
-                                        ? 'border-brand-blue ring-2 ring-brand-blue/15'
-                                        : entry.time
-                                          ? 'border-green-500 ring-1 ring-green-100'
-                                          : 'border-slate-300 focus:border-brand-blue'
-                                  }`}
-                                />
-                                {isDirty && (
-                                  <button
-                                    type="button"
-                                    disabled={isSaving}
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => updateTime(entryId, draftValue)}
-                                    className="px-2.5 py-2 rounded-md bg-brand-blue text-white text-[10px] font-bold uppercase tracking-wider hover:bg-brand-navy disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                                  >
-                                    {isSaving ? <Loader2 size={12} className="animate-spin" /> : 'Simpan'}
-                                  </button>
-                                )}
-                                {!isDirty && isSaving && (
-                                  <Loader2 size={14} className="animate-spin text-brand-blue shrink-0" />
-                                )}
-                                {!isDirty && !isSaving && isSaved && (
-                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 whitespace-nowrap">
-                                    <Check size={12} /> Tersimpan
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className={`text-xs font-black tabular-nums ${entry.time ? 'text-slate-800' : 'text-slate-400 font-semibold'}`}>
-                                {entry.time || 'Belum tercatat'}
-                              </span>
-                            )}
-                          </td>
-                          {isAdmin && (
-                            <td className="py-4 px-6 text-right">
-                              <button 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  deleteEntry(entryId, `${entry.athleteName} - ${entry.eventName}`);
-                                }}
-                                className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-red-500 transition-all active:scale-90 shadow-sm hover:shadow-md cursor-pointer"
-                                title="Hapus Entri"
-                              >
-                                <Trash2 size={16} />
-                              </button>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
+                    .map(entry => (
+                    <tr key={entry.id} className={`group hover:bg-slate-50/50 transition-all ${entry.time ? 'bg-green-50/30' : ''}`}>
+                      <td className="py-4 px-6 font-bold text-slate-700 uppercase tracking-tight">{entry.athleteName}</td>
+                      <td className="py-4 px-6 text-xs font-bold text-brand-blue uppercase tracking-widest">{entry.eventName}</td>
+                      <td className="py-4 px-6">
+                        <div className="flex items-center gap-2">
+                          <input 
+                            defaultValue={entry.time}
+                            onBlur={(e) => {
+                              if (e.target.value !== (entry.time || '')) {
+                                updateTime(entry.id!, e.target.value);
+                              }
+                            }}
+                            placeholder="00:00.00"
+                            className={`w-24 p-2 text-xs font-black tabular-nums border rounded outline-none shadow-sm transition-all ${
+                              entry.time ? 'border-green-500 bg-white ring-2 ring-green-100 ring-offset-1' : 'border-slate-200 focus:border-brand-blue'
+                            }`}
+                            readOnly={!isAdmin}
+                          />
+                        </div>
+                      </td>
+                      {isAdmin && (
+                        <td className="py-4 px-6 text-right">
+                          <button 
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteEntry(entry.id!, `${entry.athleteName} - ${entry.eventName}`);
+                            }}
+                            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-red-500 transition-all active:scale-90 shadow-sm hover:shadow-md"
+                            title="Hapus Entri"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
                   {entries.length === 0 && (
                     <tr>
-                      <td colSpan={isAdmin ? 4 : 3} className="py-20 text-center text-[10px] font-black uppercase text-slate-300 tracking-[0.2em]">Belum ada atlet terdaftar</td>
+                      <td colSpan={4} className="py-20 text-center text-[10px] font-black uppercase text-slate-300 tracking-[0.2em]">Belum ada atlet terdaftar</td>
                     </tr>
                   )}
                 </tbody>
