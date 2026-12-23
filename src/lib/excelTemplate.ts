@@ -320,13 +320,43 @@ export async function parseCompetitionExcelTemplate(
   const sheet = workbook.Sheets[targetSheetName];
   const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' });
 
-  // Locate header row within the first 15 rows
+  const normalizeHeader = (value: unknown) =>
+    String(value ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+
+  const isNameHeader = (h: string) =>
+    h.length > 0 &&
+    h.length <= 40 &&
+    (h.includes('nama lengkap') ||
+      h.includes('nama atlet') ||
+      h === 'nama' ||
+      h === 'athlete' ||
+      h === 'atlet');
+
+  const isEventHeader = (h: string) =>
+    h.length > 0 &&
+    h.length <= 40 &&
+    !h.includes('petunjuk') &&
+    !h.includes('daftar') &&
+    !h.includes('tanggal') &&
+    (h.includes('nomor gaya') ||
+      h.includes('nomor lomba') ||
+      h === 'event' ||
+      h.startsWith('event ') ||
+      h.startsWith('nomor ') ||
+      h === 'gaya' ||
+      h.startsWith('gaya '));
+
+  // Locate header row within the first 20 rows using the exact column matchers
   let headerRowIdx = -1;
-  for (let r = 0; r < Math.min(15, rows.length); r++) {
-    const cells = (rows[r] || []).map(c => String(c ?? '').trim().toLowerCase());
-    const hasNameCol = cells.some(c => c.includes('nama'));
-    const hasEventCol = cells.some(c => c.includes('nomor gaya') || c.includes('nomor lomba') || c === 'event' || c.includes('gaya'));
-    if (hasNameCol && hasEventCol) {
+  for (let r = 0; r < Math.min(20, rows.length); r++) {
+    const cells = (rows[r] || []).map(normalizeHeader);
+    if (cells[0] === 'petunjuk') continue;
+    const foundName = cells.findIndex(isNameHeader);
+    const foundEvent = cells.findIndex(isEventHeader);
+    if (foundName !== -1 && foundEvent !== -1) {
       headerRowIdx = r;
       break;
     }
@@ -336,14 +366,14 @@ export async function parseCompetitionExcelTemplate(
     throw new Error('Header tabel tidak ditemukan. Gunakan format Template Excel dari aplikasi (kolom "Nama Lengkap Atlet" dan "Nomor Gaya").');
   }
 
-  const headers = (rows[headerRowIdx] || []).map(c => String(c ?? '').trim().toLowerCase());
-  const nameColIdx = headers.findIndex(h => h.includes('nama lengkap') || h.includes('nama atlet') || h === 'nama');
+  const headers = (rows[headerRowIdx] || []).map(normalizeHeader);
+  const nameColIdx = headers.findIndex(isNameHeader);
   const genderColIdx = headers.findIndex(h => h === 'l/p' || h.includes('gender') || h.includes('kelamin'));
   const kuColIdx = headers.findIndex(h => h === 'ku' || h.includes('kelompok umur'));
   const seedTimeColIdx = headers.findIndex(h => h.includes('seed time') || h.includes('catatan waktu') || h === 'waktu' || h.includes('catatan'));
   const eventColIndices = headers
     .map((h, idx) => ({ h, idx }))
-    .filter(({ h }) => h.includes('nomor gaya') || h.includes('nomor lomba') || h === 'event' || h.includes('nomor'))
+    .filter(({ h }) => isEventHeader(h))
     .map(({ idx }) => idx);
 
   if (nameColIdx === -1 || eventColIndices.length === 0) {
