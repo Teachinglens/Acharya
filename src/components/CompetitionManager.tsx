@@ -3,7 +3,8 @@ import { collection, addDoc, query, orderBy, onSnapshot, updateDoc, doc, serverT
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { Competition, CompetitionEntry, AthleteData, SWIMMING_EVENTS, CustomEventItem } from '../types';
 import { getKelompokUmur, normalizeGender, isSameAthlete, mergeSwimmingEvents, normalizeEventName } from '../lib/athleteUtils';
-import { Plus, Trophy, Trash2, ArrowLeft, Loader2, Calendar, SlidersHorizontal, X, Check } from 'lucide-react';
+import { downloadCompetitionExcelTemplate } from '../lib/excelTemplate';
+import { Plus, Trophy, Trash2, ArrowLeft, Loader2, Calendar, SlidersHorizontal, X, Check, FileSpreadsheet } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface Props {
@@ -46,6 +47,7 @@ export default function CompetitionManager({
   const [errorEntryIds, setErrorEntryIds] = useState<Record<string, boolean>>({});
   const [strokeFilter, setStrokeFilter] = useState<string>('All');
   const [exactEventFilter, setExactEventFilter] = useState<string>('All');
+  const [downloadingCompId, setDownloadingCompId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     id: string;
@@ -228,19 +230,73 @@ export default function CompetitionManager({
     }
   };
 
+  const handleDownloadTemplate = async (comp: Competition, knownEntries?: CompetitionEntry[]) => {
+    if (!comp.id) return;
+    setDownloadingCompId(comp.id);
+    try {
+      let compEntries: CompetitionEntry[] = knownEntries || [];
+      if (!knownEntries) {
+        const snap = await getDocs(
+          query(collection(db, 'competition_entries'), where('competitionId', '==', comp.id))
+        );
+        compEntries = snap.docs.map(d => ({ id: d.id, ...d.data() } as CompetitionEntry));
+      }
+      const eventsList = mergeSwimmingEvents(
+        SWIMMING_EVENTS,
+        customEvents.map(ev => ev.name),
+        compEntries.map(e => e.eventName)
+      );
+      const fileName = downloadCompetitionExcelTemplate({
+        competition: comp,
+        entries: compEntries,
+        athletes,
+        availableEvents: eventsList,
+      });
+      setFeedback({
+        type: 'success',
+        message: `Template Excel "${fileName}" berhasil diunduh.`,
+      });
+    } catch (err) {
+      console.error('Excel export error:', err);
+      setFeedback({
+        type: 'error',
+        message: 'Gagal membuat template Excel. Silakan coba lagi.',
+      });
+    } finally {
+      setDownloadingCompId(null);
+    }
+  };
+
   const addCompetition = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const formData = new FormData(e.currentTarget);
+    const name = String(formData.get('name') || '').trim();
+    const date = String(formData.get('date') || '').trim();
+    const location = String(formData.get('location') || '').trim();
     try {
-      await addDoc(collection(db, 'competitions'), {
-        name: formData.get('name'),
-        date: formData.get('date'),
-        location: formData.get('location'),
+      const docRef = await addDoc(collection(db, 'competitions'), {
+        name,
+        date,
+        location,
         status: 'upcoming',
         createdAt: serverTimestamp()
       });
+      const newComp: Competition = {
+        id: docRef.id,
+        name,
+        date,
+        location,
+        status: 'upcoming',
+        createdAt: new Date(),
+      };
       setIsAddingComp(false);
-      setFeedback({ type: 'success', message: 'Perlombaan baru berhasil ditambahkan.' });
+      setSelectedComp(newComp);
+      setStrokeFilter('All');
+      setExactEventFilter('All');
+      setFeedback({
+        type: 'success',
+        message: `Perlombaan "${name}" berhasil dibuat. Klik tombol "Template Excel" untuk mengunduh format pendaftaran atlet.`,
+      });
     } catch (err) {
       console.error(err);
       setFeedback({ type: 'error', message: 'Gagal menambah kompetisi: ' + (err instanceof Error ? err.message : 'Pastikan Anda login sebagai admin.') });
@@ -617,7 +673,8 @@ export default function CompetitionManager({
                               e.stopPropagation();
                               deleteCompetition(comp.id!, comp.name);
                             }}
-                            className="p-1.5 rounded-full bg-red-50 text-red-500 opacity-0 group-hover:opacity-100 transition-all hover:bg-red-500 hover:text-white"
+                            className="p-1.5 rounded-full bg-red-50 text-red-500 opacity-0 group-hover:opacity-100 transition-all hover:bg-red-500 hover:text-white cursor-pointer"
+                            title="Hapus Perlombaan"
                           >
                             <Trash2 size={12} />
                           </button>
@@ -625,13 +682,32 @@ export default function CompetitionManager({
                       </div>
                     </div>
                     <h3 className="font-black text-slate-800 text-lg group-hover:text-brand-blue transition-colors uppercase tracking-tight leading-tight mb-2">{comp.name}</h3>
-                    <div className="mt-auto pt-4 border-t border-slate-50 space-y-2">
-                       <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                         <Calendar size={12} className="text-slate-300" /> {comp.date}
-                       </div>
-                       <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                         <div className="w-3 h-3 bg-slate-100 rounded-full flex items-center justify-center text-[8px] font-black italic text-slate-400">@</div> {comp.location}
-                       </div>
+                    <div className="mt-auto pt-4 border-t border-slate-50 flex items-end justify-between gap-2">
+                      <div className="space-y-2 min-w-0">
+                        <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                          <Calendar size={12} className="text-slate-300 shrink-0" /> {comp.date}
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest truncate">
+                          <div className="w-3 h-3 bg-slate-100 rounded-full flex items-center justify-center text-[8px] font-black italic text-slate-400 shrink-0">@</div> {comp.location || '-'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={downloadingCompId === comp.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDownloadTemplate(comp);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 text-[10px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        title="Unduh Template Pendaftaran Excel"
+                      >
+                        {downloadingCompId === comp.id ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <FileSpreadsheet size={12} />
+                        )}
+                        Excel
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -646,27 +722,44 @@ export default function CompetitionManager({
             exit={{ opacity: 0, x: -20 }}
             className="flex flex-col gap-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <button 
-                onClick={() => setSelectedComp(null)}
-                className="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-slate-400 hover:text-brand-blue transition-colors"
+                onClick={() => {
+                  setSelectedComp(null);
+                  setStrokeFilter('All');
+                  setExactEventFilter('All');
+                }}
+                className="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-slate-400 hover:text-brand-blue transition-colors cursor-pointer"
               >
                 <ArrowLeft size={14} /> Kembali
               </button>
               <h2 className="text-sm font-black uppercase tracking-widest text-slate-800">{selectedComp.name}</h2>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingCompId === selectedComp.id}
+                  onClick={() => handleDownloadTemplate(selectedComp, entries)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {downloadingCompId === selectedComp.id ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <FileSpreadsheet size={14} />
+                  )}
+                  Template Excel
+                </button>
                 {isAdmin && (
                   <>
                     <button 
                       onClick={() => deleteCompetition(selectedComp.id!, selectedComp.name)}
-                      className="p-2 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition-all"
+                      className="p-2 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition-all cursor-pointer"
                       title="Hapus Kompetisi"
                     >
                       <Trash2 size={16} />
                     </button>
                     <button 
                       onClick={() => setIsAddingEntry(true)}
-                      className="btn-primary py-2 px-4 flex items-center gap-2"
+                      className="bg-brand-blue text-white rounded-lg text-xs font-bold py-2 px-4 flex items-center gap-2 hover:bg-brand-navy transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
                     >
                       <Plus size={16} /> Tambah Atlet & Nomor
                     </button>
