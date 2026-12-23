@@ -228,3 +228,223 @@ export function downloadCompetitionExcelTemplate({
   XLSX.writeFile(wb, fileName);
   return fileName;
 }
+
+export interface ParsedImportEntry {
+  athleteName: string;
+  athleteId: string;
+  gender: 'Male' | 'Female';
+  ku: string;
+  eventName: string;
+  time?: string;
+  isDuplicate: boolean;
+  isNewCustomEvent: boolean;
+  matchedMaster: boolean;
+}
+
+export interface ParsedTemplateResult {
+  fileName: string;
+  entries: ParsedImportEntry[];
+  skippedRowsCount: number;
+  newCustomEvents: string[];
+  sheetName: string;
+}
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_IMPORT_ENTRIES = 500;
+
+function parseKuValue(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/^KU[\s\-]*/i, '');
+  if (!cleaned) return '10';
+  if (cleaned.includes('SENIOR') || cleaned.includes('17')) return 'Senior';
+  const match = cleaned.match(/\d+/);
+  if (match) return match[0];
+  return '10';
+}
+
+function parseSeedTimes(raw: string, rowEvents: string[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const trimmed = raw.trim();
+  if (!trimmed) return result;
+
+  if (trimmed.includes(':')) {
+    const segments = trimmed.split(/\s*\|\s*|\s*;\s*/).filter(Boolean);
+    let matchedAnyPair = false;
+    segments.forEach(seg => {
+      const colonIdx = seg.indexOf(':');
+      if (colonIdx > 0) {
+        const left = seg.slice(0, colonIdx).trim();
+        const right = seg.slice(colonIdx + 1).trim();
+        // Distinguish "25M gaya bebas: 00:25.10" from a bare time "00:25.10"
+        if (/[a-zA-Z]/.test(left) && right) {
+          matchedAnyPair = true;
+          result.set(normalizeEventName(left), right);
+        }
+      }
+    });
+    if (matchedAnyPair) return result;
+  }
+
+  // Fallback: single bare time (or status like NS/DNS/DQ) when row has 1 event
+  if (rowEvents.length === 1 && (/^\d{1,2}(:\d{1,2})?(\.\d{1,2})?$/.test(trimmed) || /^(NS|DNS|DQ|DNF|SCR)$/i.test(trimmed))) {
+    result.set(normalizeEventName(rowEvents[0]), trimmed.toUpperCase() === trimmed ? trimmed : trimmed);
+  }
+  return result;
+}
+
+export async function parseCompetitionExcelTemplate(
+  file: File,
+  athletes: AthleteData[],
+  existingEntries: CompetitionEntry[],
+  availableEvents: string[]
+): Promise<ParsedTemplateResult> {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error('Ukuran file maksimal 5 MB.');
+  }
+
+  const lowerName = file.name.toLowerCase();
+  if (!lowerName.endsWith('.xlsx') && !lowerName.endsWith('.xls') && !lowerName.endsWith('.csv')) {
+    throw new Error('Format file harus .xlsx, .xls, atau .csv.');
+  }
+
+  const buffer = await file.arrayBuffer();
+  const workbook = XLSX.read(buffer, { type: 'array' });
+  if (!workbook.SheetNames.length) {
+    throw new Error('File Excel tidak memiliki sheet yang dapat dibaca.');
+  }
+
+  const targetSheetName =
+    workbook.SheetNames.find(name => name.toLowerCase().includes('form pendaftaran')) ||
+    workbook.SheetNames.find(name => name.toLowerCase().includes('pendaftaran')) ||
+    workbook.SheetNames[0];
+
+  const sheet = workbook.Sheets[targetSheetName];
+  const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' });
+
+  // Locate header row within the first 15 rows
+  let headerRowIdx = -1;
+  for (let r = 0; r < Math.min(15, rows.length); r++) {
+    const cells = (rows[r] || []).map(c => String(c ?? '').trim().toLowerCase());
+    const hasNameCol = cells.some(c => c.includes('nama'));
+    const hasEventCol = cells.some(c => c.includes('nomor gaya') || c.includes('nomor lomba') || c === 'event' || c.includes('gaya'));
+    if (hasNameCol && hasEventCol) {
+      headerRowIdx = r;
+      break;
+    }
+  }
+
+  if (headerRowIdx === -1) {
+    throw new Error('Header tabel tidak ditemukan. Gunakan format Template Excel dari aplikasi (kolom "Nama Lengkap Atlet" dan "Nomor Gaya").');
+  }
+
+  const headers = (rows[headerRowIdx] || []).map(c => String(c ?? '').trim().toLowerCase());
+  const nameColIdx = headers.findIndex(h => h.includes('nama lengkap') || h.includes('nama atlet') || h === 'nama');
+  const genderColIdx = headers.findIndex(h => h === 'l/p' || h.includes('gender') || h.includes('kelamin'));
+  const kuColIdx = headers.findIndex(h => h === 'ku' || h.includes('kelompok umur'));
+  const seedTimeColIdx = headers.findIndex(h => h.includes('seed time') || h.includes('catatan waktu') || h === 'waktu' || h.includes('catatan'));
+  const eventColIndices = headers
+    .map((h, idx) => ({ h, idx }))
+    .filter(({ h }) => h.includes('nomor gaya') || h.includes('nomor lomba') || h === 'event' || h.includes('nomor'))
+    .map(({ idx }) => idx);
+
+  if (nameColIdx === -1 || eventColIndices.length === 0) {
+    throw new Error('Kolom "Nama Lengkap Atlet" atau "Nomor Gaya" tidak ditemukan.');
+  }
+
+  const availableByNorm = new Map<string, string>();
+  availableEvents.forEach(ev => {
+    availableByNorm.set(normalizeEventName(ev), ev);
+  });
+
+  const existingPairKeys = new Set<string>();
+  existingEntries.forEach(e => {
+    existingPairKeys.add(`${sanitizeAthleteName(e.athleteName)}::${normalizeEventName(e.eventName)}`);
+  });
+
+  const seenInFile = new Set<string>();
+  const newCustomEventMap = new Map<string, string>();
+  const parsedEntries: ParsedImportEntry[] = [];
+  let skippedRowsCount = 0;
+
+  for (let r = headerRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const rawName = String(row[nameColIdx] ?? '').trim().replace(/\s+/g, ' ');
+    if (!rawName) continue;
+
+    const rawEvents: string[] = [];
+    eventColIndices.forEach(colIdx => {
+      const cellVal = String(row[colIdx] ?? '').trim();
+      if (!cellVal) return;
+      cellVal
+        .split(/\s*[,;]\s*/)
+        .map(s => s.trim().replace(/\s+/g, ' '))
+        .filter(Boolean)
+        .forEach(ev => rawEvents.push(ev));
+    });
+
+    if (rawEvents.length === 0) {
+      skippedRowsCount += 1;
+      continue;
+    }
+
+    const matchedAthlete = athletes.find(a => isSameAthlete(a.fullName, rawName));
+    const finalName = (matchedAthlete?.fullName || rawName).slice(0, 200);
+    const athleteId = matchedAthlete?.id || '';
+
+    const rawGender = genderColIdx >= 0 ? String(row[genderColIdx] ?? '').trim() : '';
+    const gender = matchedAthlete?.gender
+      ? normalizeGender(matchedAthlete.gender)
+      : normalizeGender(rawGender);
+
+    const rawKu = kuColIdx >= 0 ? String(row[kuColIdx] ?? '').trim() : '';
+    const ku = matchedAthlete?.birthDate
+      ? getKelompokUmur(matchedAthlete.birthDate)
+      : parseKuValue(rawKu);
+
+    const rawSeedTime = seedTimeColIdx >= 0 ? String(row[seedTimeColIdx] ?? '').trim() : '';
+    const seedTimeMap = parseSeedTimes(rawSeedTime, rawEvents);
+
+    for (const rawEv of rawEvents) {
+      if (parsedEntries.length >= MAX_IMPORT_ENTRIES) {
+        throw new Error(`Maksimal ${MAX_IMPORT_ENTRIES} entri dalam satu kali upload.`);
+      }
+
+      const normEv = normalizeEventName(rawEv);
+      const canonicalEvent = availableByNorm.get(normEv) || rawEv.slice(0, 100);
+      const isNewCustomEvent = !availableByNorm.has(normEv);
+      if (isNewCustomEvent && !newCustomEventMap.has(normEv)) {
+        newCustomEventMap.set(normEv, canonicalEvent);
+      }
+
+      const pairKey = `${sanitizeAthleteName(finalName)}::${normEv}`;
+      const isDuplicate = existingPairKeys.has(pairKey) || seenInFile.has(pairKey);
+      seenInFile.add(pairKey);
+
+      const maybeTime = seedTimeMap.get(normEv);
+
+      parsedEntries.push({
+        athleteName: finalName,
+        athleteId,
+        gender,
+        ku,
+        eventName: canonicalEvent,
+        time: maybeTime || undefined,
+        isDuplicate,
+        isNewCustomEvent,
+        matchedMaster: Boolean(matchedAthlete),
+      });
+    }
+  }
+
+  if (parsedEntries.length === 0) {
+    throw new Error('Tidak ada baris atlet dengan nomor gaya yang terisi di file tersebut.');
+  }
+
+  return {
+    fileName: file.name,
+    entries: parsedEntries,
+    skippedRowsCount,
+    newCustomEvents: Array.from(newCustomEventMap.values()),
+    sheetName: targetSheetName,
+  };
+}
+

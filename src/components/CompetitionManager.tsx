@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { collection, addDoc, query, orderBy, onSnapshot, updateDoc, doc, serverTimestamp, deleteDoc, deleteField, getDocs, where } from 'firebase/firestore';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { collection, addDoc, query, orderBy, onSnapshot, updateDoc, doc, serverTimestamp, deleteDoc, deleteField, getDocs, where, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { Competition, CompetitionEntry, AthleteData, SWIMMING_EVENTS, CustomEventItem } from '../types';
 import { getKelompokUmur, normalizeGender, isSameAthlete, mergeSwimmingEvents, normalizeEventName } from '../lib/athleteUtils';
-import { downloadCompetitionExcelTemplate } from '../lib/excelTemplate';
-import { Plus, Trophy, Trash2, ArrowLeft, Loader2, Calendar, SlidersHorizontal, X, Check, FileSpreadsheet } from 'lucide-react';
+import { downloadCompetitionExcelTemplate, parseCompetitionExcelTemplate, ParsedTemplateResult } from '../lib/excelTemplate';
+import { Plus, Trophy, Trash2, ArrowLeft, Loader2, Calendar, SlidersHorizontal, X, Check, FileSpreadsheet, Upload } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface Props {
@@ -48,6 +48,12 @@ export default function CompetitionManager({
   const [strokeFilter, setStrokeFilter] = useState<string>('All');
   const [exactEventFilter, setExactEventFilter] = useState<string>('All');
   const [downloadingCompId, setDownloadingCompId] = useState<string | null>(null);
+  const [parsingUpload, setParsingUpload] = useState(false);
+  const [importingUpload, setImportingUpload] = useState(false);
+  const [uploadPreview, setUploadPreview] = useState<ParsedTemplateResult | null>(null);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const [saveNewCustomEvents, setSaveNewCustomEvents] = useState(true);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     id: string;
@@ -264,6 +270,107 @@ export default function CompetitionManager({
       });
     } finally {
       setDownloadingCompId(null);
+    }
+  };
+
+  const handleUploadFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Reset input so selecting the same file again still triggers onChange
+    e.target.value = '';
+    if (!file || !selectedComp?.id) return;
+    if (!isAdmin) {
+      setFeedback({ type: 'error', message: 'Login sebagai admin terlebih dahulu untuk upload template Excel.' });
+      return;
+    }
+
+    setParsingUpload(true);
+    try {
+      const parsed = await parseCompetitionExcelTemplate(file, athletes, entries, availableEvents);
+      setSkipDuplicates(true);
+      setSaveNewCustomEvents(true);
+      setUploadPreview(parsed);
+    } catch (err) {
+      console.error('Parse upload error:', err);
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal membaca file Excel. Pastikan format sesuai template.',
+      });
+    } finally {
+      setParsingUpload(false);
+    }
+  };
+
+  const handleConfirmUploadImport = async () => {
+    if (!selectedComp?.id || !uploadPreview) return;
+    const toImport = uploadPreview.entries.filter(item => !skipDuplicates || !item.isDuplicate);
+    if (toImport.length === 0) {
+      setFeedback({ type: 'error', message: 'Tidak ada entri baru untuk diimport.' });
+      return;
+    }
+
+    setImportingUpload(true);
+    try {
+      // Save any new custom events first so they appear in Event, Best Time, and Time Record filters
+      if (saveNewCustomEvents && uploadPreview.newCustomEvents.length > 0) {
+        const customBatch = writeBatch(db);
+        uploadPreview.newCustomEvents.forEach(evName => {
+          const ref = doc(collection(db, 'custom_events'));
+          customBatch.set(ref, {
+            name: evName.slice(0, 100),
+            createdAt: serverTimestamp(),
+          });
+        });
+        await customBatch.commit();
+      }
+
+      // Commit competition entries in safe batches (max 450 per Firestore batch)
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < toImport.length; i += CHUNK_SIZE) {
+        const chunk = toImport.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(item => {
+          const ref = doc(collection(db, 'competition_entries'));
+          const payload: Record<string, any> = {
+            competitionId: selectedComp.id,
+            competitionName: selectedComp.name,
+            date: selectedComp.date,
+            athleteName: item.athleteName,
+            athleteId: item.athleteId || '',
+            gender: item.gender,
+            ku: item.ku,
+            eventName: item.eventName,
+            status: item.time
+              ? item.time.toUpperCase() === 'DNS'
+                ? 'dns'
+                : 'finished'
+              : 'registered',
+          };
+          if (item.time) {
+            payload.time = item.time;
+          }
+          batch.set(ref, payload);
+        });
+        await batch.commit();
+      }
+
+      const skippedDupCount = uploadPreview.entries.length - toImport.length;
+      const customNote =
+        saveNewCustomEvents && uploadPreview.newCustomEvents.length > 0
+          ? ` (+${uploadPreview.newCustomEvents.length} nomor gaya custom baru)`
+          : '';
+      setUploadPreview(null);
+      setFeedback({
+        type: 'success',
+        message: `Berhasil mengimport ${toImport.length} entri dari Excel${customNote}${skippedDupCount > 0 ? `. ${skippedDupCount} duplikat dilewati.` : '.'}`,
+      });
+    } catch (err) {
+      console.error('Import upload error:', err);
+      setFeedback({
+        type: 'error',
+        message: 'Gagal mengimport data Excel ke database: ' + (err instanceof Error ? err.message : 'Pastikan Anda login sebagai admin.'),
+      });
+    } finally {
+      setImportingUpload(false);
     }
   };
 
@@ -750,6 +857,26 @@ export default function CompetitionManager({
                 </button>
                 {isAdmin && (
                   <>
+                    <input
+                      ref={uploadInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      onChange={handleUploadFileChange}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={parsingUpload}
+                      onClick={() => uploadInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:border-brand-blue hover:text-brand-blue text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {parsingUpload ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Upload size={14} />
+                      )}
+                      Upload Excel
+                    </button>
                     <button 
                       onClick={() => deleteCompetition(selectedComp.id!, selectedComp.name)}
                       className="p-2 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition-all cursor-pointer"
@@ -1167,6 +1294,151 @@ export default function CompetitionManager({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {uploadPreview && (
+        <div className="fixed inset-0 bg-brand-navy/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-3xl max-h-[85vh] overflow-hidden shadow-2xl flex flex-col">
+            <div className="px-6 py-5 border-b border-slate-200 flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Pratinjau Upload Template Excel</h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  File: <span className="font-semibold text-slate-700">{uploadPreview.fileName}</span> · Sheet: <span className="font-semibold text-slate-700">{uploadPreview.sheetName}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={importingUpload}
+                onClick={() => setUploadPreview(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-40"
+                aria-label="Tutup pratinjau"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {(() => {
+              const readyCount = uploadPreview.entries.filter(item => !skipDuplicates || !item.isDuplicate).length;
+              const dupCount = uploadPreview.entries.filter(item => item.isDuplicate).length;
+              return (
+                <>
+                  <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 space-y-3">
+                    <div className="grid grid-cols-3 gap-4 text-left">
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-500">Siap Diimport</div>
+                        <div className="text-xl font-bold text-brand-blue tabular-nums">{readyCount} entri</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-500">Duplikat Terdeteksi</div>
+                        <div className="text-xl font-bold text-amber-700 tabular-nums">{dupCount} entri</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-500">Baris Tanpa Gaya</div>
+                        <div className="text-xl font-bold text-slate-600 tabular-nums">{uploadPreview.skippedRowsCount} baris</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-x-6 gap-y-2 pt-1">
+                      <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={skipDuplicates}
+                          onChange={e => setSkipDuplicates(e.target.checked)}
+                          className="rounded border-slate-300 text-brand-blue focus:ring-brand-blue"
+                        />
+                        Lewati entri yang sudah terdaftar (duplikat)
+                      </label>
+                      {uploadPreview.newCustomEvents.length > 0 && (
+                        <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={saveNewCustomEvents}
+                            onChange={e => setSaveNewCustomEvents(e.target.checked)}
+                            className="rounded border-slate-300 text-brand-blue focus:ring-brand-blue"
+                          />
+                          Simpan {uploadPreview.newCustomEvents.length} nomor gaya baru ke Nomor Gaya Custom
+                        </label>
+                      )}
+                    </div>
+
+                    {uploadPreview.newCustomEvents.length > 0 && (
+                      <div className="text-xs text-slate-600">
+                        Nomor gaya baru: <span className="font-semibold text-brand-blue">{uploadPreview.newCustomEvents.join(', ')}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex-1 overflow-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="sticky top-0 bg-white border-b border-slate-200 z-10">
+                        <tr className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          <th className="py-2.5 px-6">Nama Atlet</th>
+                          <th className="py-2.5 px-4">Gender / KU</th>
+                          <th className="py-2.5 px-4">Nomor Gaya</th>
+                          <th className="py-2.5 px-4 text-right">Seed Time</th>
+                          <th className="py-2.5 px-6">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {uploadPreview.entries.slice(0, 150).map((item, idx) => (
+                          <tr
+                            key={`${item.athleteName}-${item.eventName}-${idx}`}
+                            className={item.isDuplicate && skipDuplicates ? 'opacity-45 bg-slate-50' : ''}
+                          >
+                            <td className="py-2.5 px-6 font-semibold text-slate-800">{item.athleteName}</td>
+                            <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap tabular-nums">
+                              {item.gender === 'Male' ? 'L' : 'P'} · KU {item.ku}
+                            </td>
+                            <td className="py-2.5 px-4 font-semibold text-brand-blue">{item.eventName}</td>
+                            <td className="py-2.5 px-4 text-right font-semibold tabular-nums text-slate-700">
+                              {item.time || '—'}
+                            </td>
+                            <td className="py-2.5 px-6 whitespace-nowrap">
+                              {item.isDuplicate ? (
+                                <span className="text-amber-700 font-semibold">
+                                  {skipDuplicates ? 'Dilewati (Duplikat)' : 'Duplikat'}
+                                </span>
+                              ) : item.isNewCustomEvent ? (
+                                <span className="text-brand-blue font-semibold">Siap · Gaya Baru</span>
+                              ) : (
+                                <span className="text-emerald-700 font-semibold">Siap</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {uploadPreview.entries.length > 150 && (
+                      <div className="px-6 py-3 text-xs text-slate-500 border-t border-slate-100 bg-slate-50">
+                        Menampilkan 150 dari {uploadPreview.entries.length} entri. Semua entri tetap akan diproses saat import.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-3">
+                    <button
+                      type="button"
+                      disabled={importingUpload}
+                      onClick={() => setUploadPreview(null)}
+                      className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200/70 transition-colors cursor-pointer disabled:opacity-40"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importingUpload || readyCount === 0}
+                      onClick={handleConfirmUploadImport}
+                      className="px-5 py-2 rounded-lg bg-brand-blue text-white text-xs font-bold hover:bg-brand-navy transition-colors disabled:opacity-40 inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      {importingUpload && <Loader2 size={14} className="animate-spin" />}
+                      Import {readyCount} Entri
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
 
       {confirmDelete && (
         <div className="fixed inset-0 bg-brand-navy/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4">
